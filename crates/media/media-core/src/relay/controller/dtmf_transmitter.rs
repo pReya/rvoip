@@ -53,6 +53,10 @@ const TICK: Duration = Duration::from_millis(20);
 /// tone as half its real length to such a peer.
 const DEFAULT_CLOCK_RATE: u32 = 8_000;
 
+/// The payload type telephone-event is sent on by convention, used when a
+/// session negotiated none.
+const DEFAULT_PAYLOAD_TYPE: u8 = 101;
+
 /// Samples in one [`TICK`] at `clock_rate`.
 const fn samples_per_tick(clock_rate: u32) -> u16 {
     // 20 ms of any sane rate fits a u16; the saturation is for a nonsense
@@ -134,6 +138,8 @@ pub struct DtmfTransmitter {
     rtp_session: Arc<Mutex<RtpSession>>,
     /// The audio stream's RTP clock rate, which the events share.
     clock_rate: u32,
+    /// The payload type the events are sent on.
+    payload_type: u8,
 }
 
 impl DtmfTransmitter {
@@ -146,6 +152,7 @@ impl DtmfTransmitter {
         Self {
             rtp_session,
             clock_rate: DEFAULT_CLOCK_RATE,
+            payload_type: DEFAULT_PAYLOAD_TYPE,
         }
     }
 
@@ -158,7 +165,16 @@ impl DtmfTransmitter {
             } else {
                 clock_rate
             },
+            payload_type: DEFAULT_PAYLOAD_TYPE,
         }
+    }
+
+    /// Send on `payload_type`, the one the session negotiated for
+    /// telephone-event, instead of the conventional 101.
+    #[must_use]
+    pub fn with_payload_type(mut self, payload_type: u8) -> Self {
+        self.payload_type = payload_type;
+        self
     }
 
     /// Spawn the RFC 4733 §2.5.1.3 packet schedule for one digit.
@@ -168,7 +184,10 @@ impl DtmfTransmitter {
     pub fn send_digit(&self, digit: char, duration_ms: u32) -> tokio::task::JoinHandle<Result<()>> {
         let rtp_session = self.rtp_session.clone();
         let clock_rate = self.clock_rate;
-        tokio::spawn(async move { run_schedule(rtp_session, digit, duration_ms, clock_rate).await })
+        let payload_type = self.payload_type;
+        tokio::spawn(async move {
+            run_schedule(rtp_session, digit, duration_ms, clock_rate, payload_type).await
+        })
     }
 
     /// Send a prevalidated sequence without overlapping telephone events.
@@ -202,6 +221,7 @@ async fn run_schedule(
     digit: char,
     duration_ms: u32,
     clock_rate: u32,
+    payload_type: u8,
 ) -> Result<()> {
     let per_tick = samples_per_tick(clock_rate);
     let event_code = DtmfEvent::from_digit(digit)
@@ -231,6 +251,7 @@ async fn run_schedule(
     let mut duration_samples: u16 = per_tick;
     send_packet(
         &rtp_session,
+        payload_type,
         event_code,
         false,
         DEFAULT_VOLUME,
@@ -249,6 +270,7 @@ async fn run_schedule(
         duration_samples = duration_samples.saturating_add(per_tick);
         send_packet(
             &rtp_session,
+            payload_type,
             event_code,
             false,
             DEFAULT_VOLUME,
@@ -269,6 +291,7 @@ async fn run_schedule(
     for _ in 0..END_OF_EVENT_RETRANSMITS {
         send_packet(
             &rtp_session,
+            payload_type,
             event_code,
             true,
             DEFAULT_VOLUME,
@@ -288,6 +311,7 @@ async fn run_schedule(
 
 async fn send_packet(
     rtp_session: &Arc<Mutex<RtpSession>>,
+    payload_type: u8,
     event: u8,
     end_of_event: bool,
     volume: u8,
@@ -308,7 +332,7 @@ async fn send_packet(
             timestamp,
             Bytes::copy_from_slice(&wire),
             marker,
-            /*PT*/ 101,
+            payload_type,
         )
         .await
         .map_err(|e| {

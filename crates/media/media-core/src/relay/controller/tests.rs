@@ -327,6 +327,64 @@ mod tests {
         controller.stop_media(&dialog).await.unwrap();
     }
 
+    /// A session that negotiated `telephone-event/16000` on its own payload
+    /// type sends DTMF on that payload type, and reads a received event's
+    /// duration at 16 kHz.
+    #[tokio::test]
+    async fn dtmf_uses_the_negotiated_telephone_event_payload_type_and_clock() {
+        let controller = MediaSessionController::new();
+        let dialog = DialogId::new("dtmf-wideband-telephone-event");
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut config = loopback_config().with_telephone_event(Some(TelephoneEventFormat {
+            payload_type: 100,
+            clock_rate: 16_000,
+        }));
+        config.remote_addr = Some(peer.local_addr().unwrap());
+        controller
+            .start_media(dialog.clone(), config)
+            .await
+            .unwrap();
+        let (dtmf_tx, mut dtmf_rx) = tokio::sync::mpsc::channel(8);
+        controller
+            .set_dtmf_callback(dialog.clone(), dtmf_tx)
+            .await
+            .unwrap();
+        let port = controller
+            .get_session_info(&dialog)
+            .await
+            .unwrap()
+            .rtp_port
+            .unwrap();
+
+        // Received: the frame's duration field is 0x0320 = 800 ticks, which
+        // is 50 ms at 16 kHz (and would be 100 ms at 8 kHz).
+        send_telephone_event(&peer, port, 100, 1, 4).await;
+        let received = tokio::time::timeout(std::time::Duration::from_secs(2), dtmf_rx.recv())
+            .await
+            .expect("DTMF on the negotiated payload type must be delivered")
+            .unwrap();
+        assert_eq!(received.digit, '4');
+        assert_eq!(received.duration_ms, 50);
+
+        // Sent: on the negotiated payload type, not on 101.
+        controller.send_dtmf_packet(&dialog, '7', 60).await.unwrap();
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut buffer = [0u8; 2048];
+            loop {
+                let (size, _) = peer.recv_from(&mut buffer).await.unwrap();
+                // Skip RTCP (packet types 192-223) sharing the RTP port.
+                if size >= 2 && !(192..=223).contains(&buffer[1]) {
+                    return RtpPacket::parse(&buffer[..size]).unwrap();
+                }
+            }
+        })
+        .await
+        .expect("a telephone-event packet must be sent");
+        assert_eq!(sent.header.payload_type, 100);
+        assert_eq!(sent.payload[0], 7);
+        controller.stop_media(&dialog).await.unwrap();
+    }
+
     /// The payload type decoded as telephone-event, for each combination of
     /// negotiated telephone-event and negotiated audio payload type.
     #[test]

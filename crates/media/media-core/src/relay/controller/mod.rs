@@ -1724,6 +1724,13 @@ fn receive_telephone_event_payload_type(
     }
 }
 
+/// Milliseconds spanned by a telephone-event `duration` field counted at
+/// `clock_rate`.
+fn telephone_event_duration_ms(duration: u16, clock_rate: u32) -> u32 {
+    let ms = u64::from(duration) * 1_000 / u64::from(clock_rate.max(1));
+    u32::try_from(ms).unwrap_or(u32::MAX)
+}
+
 /// RFC 4733 DTMF event delivered from media-core to session-core.
 #[derive(Debug, Clone, Copy)]
 pub struct DtmfNotification {
@@ -3563,6 +3570,7 @@ impl MediaSessionController {
         let dtmf_callbacks = self.dtmf_callbacks.clone();
         let codec_runtimes = self.codec_runtimes.clone();
         let media_directions = self.media_directions.clone();
+        let sessions = self.sessions.clone();
 
         // RFC 4733 §2.5.1.3 retransmit dedup formerly lived here as a
         // `(ssrc, rtp_timestamp)` seen-set. Sprint 2.5 P4 moved it
@@ -3861,10 +3869,15 @@ impl MediaSessionController {
                                     12..=15 => (b'A' + (event - 12)) as char,
                                     _ => '?',
                                 };
-                                // RFC 4733 telephone-event clock is
-                                // 8 kHz by default; one timestamp tick
-                                // is 1/8 ms, hence / 8.
-                                let duration_ms = (duration as u32) / 8;
+                                // The duration counts ticks of the
+                                // negotiated telephone-event clock, read
+                                // live so a re-INVITE that changes it is
+                                // followed; 8 kHz when none was negotiated.
+                                let clock_rate = sessions
+                                    .get(&dialog_id)
+                                    .and_then(|entry| entry.value().config.telephone_event())
+                                    .map_or(8_000, |format| format.clock_rate);
+                                let duration_ms = telephone_event_duration_ms(duration, clock_rate);
                                 let notification = DtmfNotification {
                                     digit,
                                     duration_ms,

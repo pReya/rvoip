@@ -7,6 +7,11 @@
 //! only arrives if both directions really run at 16 kHz.
 //!
 //! The second call offers narrowband first and wideband last, and checks that the answer still picks wideband.
+//!
+//! Both calls also send a DTMF digit. The offer carries a 16 kHz
+//! telephone-event (`100 telephone-event/16000`) beside the 8 kHz one, and a
+//! wideband call negotiates the 16 kHz one, so the digit only arrives if the
+//! sender uses that payload type and the receiver decodes it.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,6 +31,10 @@ const BOB_TONE_HZ: f32 = 6_000.0;
 const PCMA_WB_PT: u8 = 120;
 const PCMU_WB_PT: u8 = 121;
 const TELEPHONE_EVENT_PT: u8 = 101;
+
+const DTMF_DIGIT: char = '5';
+/// Frame after which Alice sends the digit, once audio is flowing.
+const DTMF_AT_FRAME: usize = 50;
 
 const MIN_RECEIVED_FRAMES: usize = 50;
 const DOMINANCE_RATIO: f32 = 5.0;
@@ -100,6 +109,8 @@ async fn run_call(
     let offer_slot = offer_sdp.clone();
     let bob_media = Arc::new(Mutex::new(None));
     let bob_media_slot = bob_media.clone();
+    let bob_digit = Arc::new(Mutex::new(None));
+    let bob_digit_slot = bob_digit.clone();
 
     let bob_task = tokio::spawn(async move {
         let incoming = tokio::time::timeout(Duration::from_secs(10), bob.wait_for_incoming())
@@ -114,6 +125,15 @@ async fn run_call(
         if let Ok(mut slot) = bob_media_slot.lock() {
             *slot = negotiated;
         }
+
+        let mut events = handle.events().await.expect("bob opens the event stream");
+        let dtmf = tokio::spawn(async move {
+            if let Some((_, digit)) = events.next_dtmf().await {
+                if let Ok(mut slot) = bob_digit_slot.lock() {
+                    *slot = Some(digit);
+                }
+            }
+        });
 
         let audio = handle.audio().await.expect("bob opens the audio stream");
         let (sender, mut receiver) = audio.split();
@@ -142,6 +162,7 @@ async fn run_call(
         let _ = handle.wait_for_end(Some(Duration::from_secs(5))).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         recv.abort();
+        dtmf.abort();
     });
 
     let call_id = alice
@@ -180,6 +201,12 @@ async fn run_call(
     });
 
     for i in 0..FRAMES {
+        if i == DTMF_AT_FRAME {
+            handle
+                .send_dtmf(DTMF_DIGIT)
+                .await
+                .expect("alice sends a DTMF digit");
+        }
         let frame = AudioFrame::new(
             generate_tone(ALICE_TONE_HZ, i),
             RATE,
@@ -209,6 +236,12 @@ async fn run_call(
         .expect("bob negotiated media");
     assert_eq!(bob_media.codec, expected.0, "bob: {bob_media:?}");
     assert_eq!(bob_media.clock_rate, RATE, "bob: {bob_media:?}");
+
+    assert_eq!(
+        *bob_digit.lock().unwrap(),
+        Some(DTMF_DIGIT),
+        "bob did not receive alice's DTMF digit"
+    );
 
     let alice_samples = alice_received.lock().map(|g| g.clone()).unwrap_or_default();
     let bob_samples = bob_received.lock().map(|g| g.clone()).unwrap_or_default();
@@ -263,6 +296,12 @@ async fn wideband_pcmu_call_carries_audio_above_4_khz() {
     .await;
     assert!(offer.contains("a=rtpmap:121 PCMU/16000"), "{offer}");
     assert!(!offer.contains("PCMU/8000"), "{offer}");
+    assert!(offer.contains("RTP/AVP 121 101 100\r\n"), "{offer}");
+    assert!(
+        offer.contains("a=rtpmap:100 telephone-event/16000"),
+        "{offer}"
+    );
+    assert!(offer.contains("a=fmtp:100 0-15"), "{offer}");
 }
 
 /// Narrowband first, `0 8 120 121 101`: an answerer
@@ -283,4 +322,12 @@ async fn answerer_prefers_wideband_g711_in_a_narrowband_first_offer() {
     .await;
     assert!(offer.contains("a=rtpmap:120 PCMA/16000"), "{offer}");
     assert!(offer.contains("a=rtpmap:121 PCMU/16000"), "{offer}");
+    assert!(
+        offer.contains("a=rtpmap:101 telephone-event/8000"),
+        "{offer}"
+    );
+    assert!(
+        offer.contains("a=rtpmap:100 telephone-event/16000"),
+        "{offer}"
+    );
 }

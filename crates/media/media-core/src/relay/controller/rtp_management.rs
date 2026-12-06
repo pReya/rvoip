@@ -532,7 +532,7 @@ impl MediaSessionController {
         digit: char,
         duration_ms: u32,
     ) -> Result<()> {
-        use super::dtmf_transmitter::{validate_dtmf_sequence, DtmfTransmitter};
+        use super::dtmf_transmitter::validate_dtmf_sequence;
 
         let mut encoded = [0u8; 4];
         let encoded_digit = digit.encode_utf8(&mut encoded);
@@ -543,8 +543,7 @@ impl MediaSessionController {
             .await
             .ok_or_else(|| Error::session_not_found(dialog_id.as_str()))?;
 
-        let transmitter =
-            DtmfTransmitter::with_clock_rate(rtp_session, self.negotiated_clock_rate(dialog_id));
+        let transmitter = self.dtmf_transmitter(rtp_session, dialog_id);
         let _handle = transmitter.send_digit(digit, duration_ms);
         // Drop the handle — fire-and-forget. The schedule runs to
         // completion in the background and logs any wire-level send
@@ -568,6 +567,28 @@ impl MediaSessionController {
             .map_or(8_000, |entry| entry.value().format.clock_rate)
     }
 
+    /// A transmitter for this dialog: tone durations at the audio clock, and
+    /// events on the negotiated telephone-event payload type, or on the
+    /// conventional 101 when the session negotiated none.
+    fn dtmf_transmitter(
+        &self,
+        rtp_session: Arc<tokio::sync::Mutex<RtpSession>>,
+        dialog_id: &DialogId,
+    ) -> super::dtmf_transmitter::DtmfTransmitter {
+        let transmitter = super::dtmf_transmitter::DtmfTransmitter::with_clock_rate(
+            rtp_session,
+            self.negotiated_clock_rate(dialog_id),
+        );
+        match self
+            .sessions
+            .get(dialog_id)
+            .and_then(|entry| entry.value().config.telephone_event())
+        {
+            Some(format) => transmitter.with_payload_type(format.payload_type),
+            None => transmitter,
+        }
+    }
+
     /// Send a bounded RFC 4733 sequence with non-overlapping tones.
     ///
     /// Validation covers the complete sequence before the RTP session is
@@ -581,14 +602,14 @@ impl MediaSessionController {
         duration_ms: u32,
         inter_digit_ms: u32,
     ) -> Result<()> {
-        use super::dtmf_transmitter::{validate_dtmf_sequence, DtmfTransmitter};
+        use super::dtmf_transmitter::validate_dtmf_sequence;
 
         validate_dtmf_sequence(digits, duration_ms, inter_digit_ms)?;
         let rtp_session = self
             .get_rtp_session(dialog_id)
             .await
             .ok_or_else(|| Error::session_not_found(dialog_id.as_str()))?;
-        DtmfTransmitter::with_clock_rate(rtp_session, self.negotiated_clock_rate(dialog_id))
+        self.dtmf_transmitter(rtp_session, dialog_id)
             .send_sequence(digits, duration_ms, inter_digit_ms)
             .await
     }
